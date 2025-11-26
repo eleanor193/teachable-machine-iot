@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Teachable Machine Control Panel</title>
+
+<style>
+    body {
+        margin: 0;
+        font-family: "Courier New", monospace;
+        background: #001900;
+        color: #00ff66;
+        text-shadow: 0 0 8px #00ff66;
+        padding: 20px;
+        overflow: hidden;
+    }
+
+    /* Matrix canvas */
+    #matrix-canvas {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100vw;
+        height: 100vh;
+        z-index: -1;
+    }
+
+    h1, h2, h3, div, span {
+        font-weight: normal;
+    }
+
+    .panel {
+        border: 2px solid #00ff66;
+        padding: 15px;
+        margin-bottom: 20px;
+        border-radius: 6px;
+        box-shadow: 0 0 10px #00ff66;
+        background: rgba(0, 20, 0, 0.6); /* slight transparency so matrix is visible */
+    }
+
+    button {
+        background: #003300;
+        color: #00ff66;
+        border: 1px solid #00ff66;
+        padding: 6px 12px;
+        cursor: pointer;
+        font-family: inherit;
+        text-shadow: 0 0 5px #00ff66;
+        border-radius: 4px;
+    }
+
+    button:hover {
+        background: #004400;
+        box-shadow: 0 0 8px #00ff66;
+    }
+
+    input {
+        background: #000;
+        border: 1px solid #00ff66;
+        color: #00ff66;
+        padding: 4px;
+        font-family: inherit;
+        text-shadow: 0 0 4px #00ff66;
+    }
+
+    #webcam-container canvas {
+        border: 2px solid #00ff66;
+        box-shadow: 0 0 10px #00ff66;
+        margin-top: 10px;
+    }
+
+    #label-container div {
+        margin-top: 4px;
+        padding: 4px;
+        border-bottom: 1px dashed #00ff66;
+        opacity: 0.9;
+    }
+</style>
+</head>
+
+<body>
+
+<!-- Matrix Canvas -->
+<canvas id="matrix-canvas"></canvas>
+
+<h2>📟 Teachable Machine Image Model </h2>
+
+<div class="panel">
+    <button type="button" onclick="init()">▶ Start Model</button>
+</div>
+
+<div class="panel">
+    <div>ESP32 Connection</div>
+    <div style="margin:8px 0">
+        ESP32 IP:
+        <input id="ip" value="192.168.1.50">
+        &nbsp;Port:
+        <input id="port" value="8081" size="5">
+        &nbsp;
+        <button onclick="testESP32()">Test ESP32</button>
+    </div>
+</div>
+
+<div class="panel">
+    Status: <span id="status">Idle</span>
+</div>
+
+<div class="panel">
+    <div id="webcam-container"></div>
+    <div id="label-container"></div>
+</div>
+
+<!-- Teachable Machine & TFJS -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@latest/dist/teachablemachine-image.min.js"></script>
+
+<script>
+// Matrix animation
+const canvas = document.getElementById("matrix-canvas");
+const ctx = canvas.getContext("2d");
+
+function resizeMatrix() {
+    canvas.width = window.innerWidth;
+    canvas.height = window.innerHeight;
+}
+resizeMatrix();
+window.addEventListener("resize", resizeMatrix);
+
+// Characters to fall (Matrix style)
+const chars = "アァカサタナハマヤラワ0123456789$%&#+-*/ﾊﾐﾑﾒﾓｱｶｻﾅﾊ0123456789";
+const fontSize = 18;
+const columns = Math.floor(canvas.width / fontSize);
+
+// One drop per column
+const drops = Array(columns).fill(1);
+
+function drawMatrix() {
+    // Fade background slightly each frame (creates trail effect)
+    ctx.fillStyle = "rgba(0, 20, 0, 0.08)";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = "#00ff66";
+    ctx.font = fontSize + "px monospace";
+
+    drops.forEach((y, i) => {
+        const text = chars[Math.floor(Math.random() * chars.length)];
+        const x = i * fontSize;
+
+        ctx.fillText(text, x, y * fontSize);
+
+        // Reset drop when off-screen
+        if (y * fontSize > canvas.height && Math.random() > 0.975) {
+            drops[i] = 0;
+        }
+
+        drops[i] += 0.5;
+    });
+
+    requestAnimationFrame(drawMatrix);
+}
+drawMatrix();
+
+// JavaScript
+
+const URL = "https://teachablemachine.withgoogle.com/models/_L6Pt1zdz/";
+
+let model, webcam, labelContainer, maxPredictions;
+
+const PROB_THRESHOLD = 0.80;
+const HOLD_MS        = 500;
+const DEBOUNCE_MS    = 800;
+
+let lastState      = null;
+let currentLabel   = null;
+let stableStart    = 0;
+let lastSendTime   = 0;
+
+const statusEl = document.getElementById("status");
+const ipEl     = document.getElementById("ip");
+const portEl   = document.getElementById("port");
+
+function setStatus(msg) {
+    statusEl.textContent = msg;
+}
+
+function isValidIP(str){
+    const m = str.trim().match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return false;
+    return m.slice(1).every(o => +o >= 0 && +o <= 255);
+}
+
+function getBaseURL(){
+    const ip = ipEl.value.trim();
+    const port = portEl.value.trim();
+    if (!isValidIP(ip)) return null;
+    return `http://${ip}${port ? (":" + port) : ""}`;
+}
+
+async function testESP32(){
+    const base = getBaseURL();
+    if (!base){
+        setStatus("IP không hợp lệ");
+        return;
+    }
+    try {
+        const res = await fetch(`${base}/led?state=off`, { method: "GET" });
+        if (res.ok){
+            setStatus("ESP32 Connected");
+        } else {
+            setStatus("ESP32 trả HTTP " + res.status);
+        }
+    } catch (e) {
+        setStatus("Không kết nối được ESP32");
+    }
+}
+
+async function sendToESP32(state){
+    const base = getBaseURL();
+    if (!base){
+        setStatus("IP không hợp lệ, không gửi");
+        return;
+    }
+    try {
+        const res = await fetch(`${base}/led?state=${state}`, { method: "GET" });
+        if (!res.ok){
+            setStatus("Gửi lỗi HTTP " + res.status);
+        } else {
+            setStatus(`Đã gửi: ${state.toUpperCase()}`);
+        }
+    } catch (e) {
+        setStatus("Không gửi được tới ESP32");
+    }
+}
+
+async function init() {
+    const modelURL = URL + "model.json";
+    const metadataURL = URL + "metadata.json";
+
+    model = await tmImage.load(modelURL, metadataURL);
+    maxPredictions = model.getTotalClasses();
+
+    const flip = true;
+    webcam = new tmImage.Webcam(200, 200, flip);
+    await webcam.setup();
+    await webcam.play();
+    window.requestAnimationFrame(loop);
+
+    document.getElementById("webcam-container").appendChild(webcam.canvas);
+    labelContainer = document.getElementById("label-container");
+    for (let i = 0; i < maxPredictions; i++) {
+        labelContainer.appendChild(document.createElement("div"));
+    }
+
+    setStatus("Model & camera ready");
+}
+
+async function loop() {
+    webcam.update();
+    await predict();
+    window.requestAnimationFrame(loop);
+}
+
+async function predict() {
+    const prediction = await model.predict(webcam.canvas);
+
+    for (let i = 0; i < maxPredictions; i++) {
+        labelContainer.childNodes[i].innerHTML =
+            prediction[i].className + ": " + prediction[i].probability.toFixed(2);
+    }
+
+    if (maxPredictions < 2) return;
+
+    const p1 = prediction[0].probability;
+    const p2 = prediction[1].probability;
+
+    let newLabel = null;
+    if (p1 >= PROB_THRESHOLD && p1 > p2) newLabel = "class1";
+    else if (p2 >= PROB_THRESHOLD && p2 > p1) newLabel = "class2";
+    else return;
+
+    const now = performance.now();
+
+    if (newLabel !== currentLabel) {
+        currentLabel = newLabel;
+        stableStart = now;
+        return;
+    }
+
+    if (now - stableStart < HOLD_MS) return;
+
+    const desiredState = currentLabel === "class1" ? "on" : "off";
+
+    if (desiredState !== lastState && (now - lastSendTime) >= DEBOUNCE_MS) {
+        lastState = desiredState;
+        lastSendTime = now;
+        sendToESP32(desiredState);
+    }
+}
+</script>
+
+</body>
+</html>
